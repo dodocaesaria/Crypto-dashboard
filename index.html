@@ -1469,20 +1469,32 @@ body { margin: 0; background: #0b0d12; padding: 24px 12px; }
       grid.appendChild(detail);
     });
 
-    document.getElementById('pf-total-value').textContent = fmtUsd(totalValue, 0);
-    document.getElementById('pf-total-modal').textContent = fmtUsd(totalModal, 0);
+    // If not a single coin has a live/manual price yet (e.g. CoinGecko is
+    // rate-limited and every fetch failed), showing "$0" / "-100%" reads as
+    // a real loss. Show a neutral waiting state instead — it isn't one.
+    const anyLive = rowsData.some(d => d.hasLive);
+    const pnlEl = document.getElementById('pf-total-pnl');
+    if (!anyLive && rowsData.length > 0) {
+      document.getElementById('pf-total-value').textContent = '—';
+      document.getElementById('pf-total-modal').textContent = fmtUsd(totalModal, 0);
+      pnlEl.className = 'pf-hero-pnl';
+      pnlEl.textContent = 'menunggu harga…';
+      document.getElementById('pf-modalbar-fill').style.width = '0%';
+    } else {
+      document.getElementById('pf-total-value').textContent = fmtUsd(totalValue, 0);
+      document.getElementById('pf-total-modal').textContent = fmtUsd(totalModal, 0);
+      const totalPnl = totalValue - totalModal;
+      const totalPnlPct = totalModal ? (totalPnl / totalModal) * 100 : 0;
+      pnlEl.className = 'pf-hero-pnl ' + (totalPnl >= 0 ? 'gain-txt' : 'loss-txt');
+      pnlEl.textContent = (totalPnl >= 0 ? '+' : '') + fmtUsd(totalPnl, 0) + '  (' + (totalPnlPct >= 0 ? '+' : '') + totalPnlPct.toFixed(1) + '%)';
+      const barPct = totalModal ? Math.max(0, Math.min(100, (totalValue / totalModal) * 100)) : 0;
+      document.getElementById('pf-modalbar-fill').style.width = barPct + '%';
+      document.getElementById('pf-modalbar-fill').style.background = totalPnl >= 0 ? 'var(--gain)' : 'var(--loss)';
+    }
     const realizedEl = document.getElementById('pf-total-realized');
     realizedEl.textContent = (totalRealized >= 0 ? '+' : '') + fmtUsd(totalRealized, 0);
     realizedEl.className = 'mono ' + (totalRealized >= 0 ? 'gain-txt' : 'loss-txt');
     document.getElementById('pf-realized-row').style.display = totalRealized !== 0 ? 'block' : 'none';
-    const totalPnl = totalValue - totalModal;
-    const totalPnlPct = totalModal ? (totalPnl / totalModal) * 100 : 0;
-    const pnlEl = document.getElementById('pf-total-pnl');
-    pnlEl.className = 'pf-hero-pnl ' + (totalPnl >= 0 ? 'gain-txt' : 'loss-txt');
-    pnlEl.textContent = (totalPnl >= 0 ? '+' : '') + fmtUsd(totalPnl, 0) + '  (' + (totalPnlPct >= 0 ? '+' : '') + totalPnlPct.toFixed(1) + '%)';
-    const barPct = totalModal ? Math.max(0, Math.min(100, (totalValue / totalModal) * 100)) : 0;
-    document.getElementById('pf-modalbar-fill').style.width = barPct + '%';
-    document.getElementById('pf-modalbar-fill').style.background = totalPnl >= 0 ? 'var(--gain)' : 'var(--loss)';
 
     // Allocation bar — only coins with live-priced value > 0 get a segment.
     const allocWrap = document.getElementById('pf-alloc-wrap');
