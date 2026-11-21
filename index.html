@@ -741,6 +741,13 @@ body { margin: 0; background: #0b0d12; padding: 24px 12px; }
         </div>
         <div class="pf-add-err" id="cloud-err"></div>
         <button class="pf-add-submit full" onclick="submitCloudConfig()">Simpan & Sambungkan</button>
+        <div class="pf-sold-line full" id="cloud-status" style="margin:4px 0;">${cloudStatus}</div>
+        <div class="full">
+          <label>Backup / pulihkan (salin teks ini dan simpan di Notes)</label>
+          <textarea id="cloud-backup" rows="4" placeholder="Tekan Backup untuk menampilkan data, atau tempel backup lalu tekan Pulihkan" style="width:100%;background:var(--surface-2);border:1px solid var(--border);color:var(--text);font-family:'IBM Plex Mono',monospace;font-size:11px;border-radius:6px;padding:7px;"></textarea>
+        </div>
+        <button class="pf-add-submit full" onclick="cloudBackupText()">Backup (tampilkan teks)</button>
+        <button class="pf-add-submit full" onclick="cloudRestoreText()">Pulihkan dari teks</button>
         <button class="pf-del-coin full" id="cloud-disconnect-btn" style="display:none;" onclick="disconnectCloud()">Putuskan sinkronisasi</button>
       </div>
     </div>
@@ -1060,36 +1067,140 @@ body { margin: 0; background: #0b0d12; padding: 24px 12px; }
     }
   }
 
+  let cloudReady = false;      // true only after a confirmed pull — pushes are blocked until then
+  let cloudStatus = '';
+  function setCloudStatus(msg) {
+    cloudStatus = msg || '';
+    const el = document.getElementById('cloud-status');
+    if (el) el.textContent = cloudStatus;
+  }
+  function replaceMap(target, src) {
+    Object.keys(target).forEach(k => { delete target[k]; });
+    if (src && typeof src === 'object') Object.keys(src).forEach(k => { target[k] = src[k]; });
+  }
+  // Cloud is the source of truth: REPLACE local data (not merge) so a stale device becomes identical to cloud.
+  function replaceFullState(st) {
+    if (!st || typeof st !== 'object') return;
+    replaceMap(ADDED_LOTS, st.addedLots);
+    replaceMap(CUSTOM_COINS, st.customCoins);
+    replaceMap(SELLS, st.sells);
+    replaceMap(SEED_EDITS, st.seedEdits);
+    replaceMap(SEED_DELETED, st.seedDeleted);
+    FUTURES.length = 0;
+    if (Array.isArray(st.futures)) FUTURES.push(...st.futures);
+    if (st.manualPrices) Object.keys(st.manualPrices).forEach(k => { manualPrice[k] = st.manualPrices[k]; });
+  }
+  function persistLocalAll() {   // write to localStorage only, never triggers a cloud push
+    lsSet('added-lots', JSON.stringify(ADDED_LOTS));
+    lsSet('custom-coins', JSON.stringify(CUSTOM_COINS));
+    lsSet('sells', JSON.stringify(SELLS));
+    lsSet('seed-edits', JSON.stringify(SEED_EDITS));
+    lsSet('seed-deleted', JSON.stringify(SEED_DELETED));
+    lsSet('futures-positions', JSON.stringify(FUTURES));
+    lsSet('manual-prices', JSON.stringify(manualPrice));
+  }
+  function stashLocalBackup() {
+    try { lsSet('backup-before-pull', JSON.stringify({ at: Date.now(), state: getFullState() })); } catch (e) {}
+  }
+  function localHasData() {
+    return Object.keys(ADDED_LOTS).length || Object.keys(SELLS).length || FUTURES.length ||
+           Object.keys(CUSTOM_COINS).length || Object.keys(SEED_EDITS).length || Object.keys(SEED_DELETED).length;
+  }
+
+  // returns {status:'ok'|'empty'|'error', updatedAt, state}
   async function cloudPull() {
-    if (!cloudDb || !cloudCode) return false;
+    if (!cloudDb || !cloudCode) return { status: 'error' };
     try {
       const doc = await cloudDb.collection('portfolios').doc(cloudCode).get();
-      if (doc.exists) {
-        const data = doc.data();
-        if (data && data.json) {
-          applyFullState(JSON.parse(data.json));
-          return true;
-        }
+      if (!doc.exists) return { status: 'empty' };
+      const data = doc.data();
+      if (data && data.json) {
+        return { status: 'ok', updatedAt: data.updatedAt || 0, state: JSON.parse(data.json) };
       }
-      return false;
+      return { status: 'empty' };
     } catch (e) {
-      return false;
+      return { status: 'error' };
     }
   }
   async function cloudPush() {
-    if (!cloudDb || !cloudCode) return;
+    if (!cloudDb || !cloudCode) return false;
+    if (!cloudReady) return false;   // never overwrite cloud before we've confirmed what's in it
     try {
+      const now = Date.now();
       await cloudDb.collection('portfolios').doc(cloudCode).set({
         json: JSON.stringify(getFullState()),
-        updatedAt: Date.now(),
+        updatedAt: now,
       });
-    } catch (e) { /* offline or rules issue — local copy is still safe */ }
+      lsSet('synced-at', String(now));
+      lsSet('dirty', '0');
+      setCloudStatus('✓ tersinkron ' + new Date(now).toLocaleTimeString('id-ID'));
+      return true;
+    } catch (e) {
+      setCloudStatus('⚠ gagal kirim ke cloud — tersimpan di HP ini saja');
+      return false;
+    }
   }
   function scheduleCloudSync() {
     if (!cloudDb) return;
+    lsSet('dirty', '1');
+    if (!cloudReady) {
+      setCloudStatus('⚠ cloud belum berhasil dibaca — perubahan HANYA tersimpan di HP ini, tidak dikirim');
+      return;
+    }
     clearTimeout(cloudSyncTimer);
     cloudSyncTimer = setTimeout(cloudPush, 900);
   }
+  // Pull + reconcile. Returns true if local data was replaced from cloud.
+  async function reconcileWithCloud() {
+    const r = await cloudPull();
+    if (r.status === 'error') {
+      cloudReady = false;
+      setCloudStatus('⚠ gagal tarik data cloud — data bisa jadi basi. Perubahan TIDAK dikirim. Coba refresh.');
+      return false;
+    }
+    if (r.status === 'empty') {
+      cloudReady = true;
+      if (localHasData()) await cloudPush();
+      else setCloudStatus('cloud masih kosong');
+      return false;
+    }
+    const syncedAt = parseInt(lsGet('synced-at') || '0', 10) || 0;
+    const dirty = lsGet('dirty') === '1';
+    if (dirty && syncedAt >= r.updatedAt) {
+      cloudReady = true;            // local edits are newer than cloud → send them up
+      await cloudPush();
+      return false;
+    }
+    if (localHasData()) stashLocalBackup();
+    replaceFullState(r.state);
+    persistLocalAll();
+    lsSet('synced-at', String(r.updatedAt));
+    lsSet('dirty', '0');
+    cloudReady = true;
+    setCloudStatus('✓ data cloud dimuat ' + new Date().toLocaleTimeString('id-ID'));
+    return true;
+  }
+
+  window.cloudBackupText = function () {
+    const el = document.getElementById('cloud-backup');
+    if (el) { el.value = JSON.stringify(getFullState()); el.focus(); el.select(); }
+  };
+  window.cloudRestoreText = async function () {
+    const el = document.getElementById('cloud-backup');
+    const errEl = document.getElementById('cloud-err');
+    let st;
+    try { st = JSON.parse((el.value || '').trim()); if (!st || typeof st !== 'object' || !st.addedLots) throw 0; }
+    catch (e) { errEl.textContent = 'Teks backup tidak valid. Tempel JSON backup lengkap.'; errEl.style.display = 'block'; return; }
+    if (!confirm('Ganti SEMUA data di HP ini (dan cloud, kalau tersambung) dengan backup ini?')) return;
+    errEl.style.display = 'none';
+    stashLocalBackup();
+    replaceFullState(st);
+    persistLocalAll();
+    lsSet('dirty', '1');
+    if (cloudDb) { cloudReady = true; await cloudPush(); }
+    render();
+    pfRefresh();
+  };
 
   function updateCloudButtonLabel() {
     const btn = document.getElementById('pf-cloud-toggle-btn');
@@ -1152,8 +1263,8 @@ body { margin: 0; background: #0b0d12; padding: 24px 12px; }
     document.getElementById('pf-cloud-panel').classList.remove('show');
     // First connection: pull whatever's already there for this code (in case
     // another device already synced), then push our current local state too.
-    const pulled = await cloudPull();
-    await cloudPush();
+    cloudReady = false;
+    const pulled = await reconcileWithCloud();
     render();
     if (pulled) pfRefresh();
   };
@@ -1161,6 +1272,7 @@ body { margin: 0; background: #0b0d12; padding: 24px 12px; }
   window.disconnectCloud = function () {
     cloudDb = null;
     cloudCode = null;
+    cloudReady = false;
     lsSet('cloud-config', '');
     updateCloudButtonLabel();
   };
@@ -1173,7 +1285,7 @@ body { margin: 0; background: #0b0d12; padding: 24px 12px; }
     if (!ok) return;
     cloudCode = saved.code;
     updateCloudButtonLabel();
-    await cloudPull();
+    await reconcileWithCloud();
   }
 
   async function loadSavedPrices() {
